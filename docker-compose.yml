@@ -1,0 +1,65 @@
+# =============================================================================
+# VanTC - Digital Twin of Vancouver Transit
+# Docker Compose: Neo4j optimized for NVIDIA DGX Spark (ARM64 / 128GB Unified)
+# =============================================================================
+# The official neo4j image is multi-arch; Docker auto-selects linux/arm64.
+# Memory tuning assumes a dedicated 128GB DGX Spark with ~80GB available
+# after reserving headroom for the OS, PyTorch, and the ingestion stack.
+# =============================================================================
+
+services:
+  neo4j:
+    image: neo4j:2026.01.3-community
+    container_name: vantc-neo4j
+    restart: unless-stopped
+    ports:
+      - "7474:7474"   # Neo4j Browser UI
+      - "7687:7687"   # Bolt protocol
+    environment:
+      # --- Authentication ---------------------------------------------------
+      NEO4J_AUTH: "${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-vantc_transit_2026}"
+
+      # --- Memory (tuned for 128GB Unified Memory) --------------------------
+      # Heap: 16GB avoids long GC pauses while leaving room for page cache.
+      NEO4J_server_memory_heap_initial__size: "16g"
+      NEO4J_server_memory_heap_max__size: "16g"
+      # Page cache: 48GB for the full Vancouver transit/road graph + indexes.
+      NEO4J_server_memory_pagecache_size: "48g"
+      # Transaction memory pool.
+      NEO4J_dbms_memory_transaction_total_max: "8g"
+
+      # --- Plugins -----------------------------------------------------------
+      # APOC: utility procedures (periodic iteration, date handling, etc.)
+      # GDS:  Graph Data Science library (FastRP embeddings, graph projection)
+      NEO4J_PLUGINS: '["apoc", "graph-data-science"]'
+
+      # --- Network & Performance ---------------------------------------------
+      NEO4J_server_bolt_advertised__address: "localhost:7687"
+      NEO4J_server_http_advertised__address: "localhost:7474"
+      # Allow larger result sets for bulk Cypher exports.
+      NEO4J_dbms_security_procedures_unrestricted: "apoc.*,gds.*"
+      NEO4J_dbms_security_procedures_allowlist: "apoc.*,gds.*"
+
+      # --- APOC configuration ------------------------------------------------
+      NEO4J_apoc_export_file_enabled: "true"
+      NEO4J_apoc_import_file_enabled: "true"
+      NEO4J_apoc_import_file_use__neo4j__config: "true"
+
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+      - neo4j_plugins:/plugins
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:7474 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  neo4j_data:
+    driver: local
+  neo4j_logs:
+    driver: local
+  neo4j_plugins:
+    driver: local

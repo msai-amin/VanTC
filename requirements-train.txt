@@ -1,0 +1,25 @@
+# =============================================================================
+# VanTC -- Training Dependencies (install inside NGC PyTorch container)
+# The NGC container already ships PyTorch + CUDA for Grace Blackwell.
+#
+# Usage (inside Dockerfile.train or interactive container):
+#   pip install -r requirements-train.txt
+# =============================================================================
+
+# --- PyTorch Geometric (install matching PyTorch + CUDA from the container) --
+# These are installed via pip with the correct --find-links index.
+# The Dockerfile.train handles the --find-links URL; list packages here.
+torch-geometric>=2.5
+torch-geometric-temporal>=0.54
+
+# --- Neo4j driver (async, for data extraction) ------------------------------
+neo4j>=5.20
+
+# --- Numerical ---------------------------------------------------------------
+numpy>=1.26
+
+# --- Logging / Visualisation ------------------------------------------------
+tensorboard>=2.16
+
+# --- Utilities ---------------------------------------------------------------
+python-dotenv>=1.0
