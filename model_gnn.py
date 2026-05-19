@@ -80,11 +80,13 @@ log = logging.getLogger("procureiq.model")
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 log.info("Using device: %s", DEVICE)
 if DEVICE.type == "cuda":
+    _props = torch.cuda.get_device_properties(0)
+    _mem = getattr(_props, "total_memory", None) or getattr(_props, "total_mem", 0)
     log.info(
         "GPU: %s  |  CUDA %s  |  Memory: %.1f GB",
         torch.cuda.get_device_name(0),
         torch.version.cuda,
-        torch.cuda.get_device_properties(0).total_mem / 1e9,
+        _mem / 1e9,
     )
 
 
@@ -470,8 +472,12 @@ def build_dataset(extractor: Neo4jDataExtractor) -> dict[str, Any]:
     Feature vector per node per timestep (66 dims):
       [fastrp_0 .. fastrp_63, prod_delay, procurement_delay]
 
+    Tensors are stored separately and combined per-snapshot on-the-fly during
+    training to avoid a ~100 GB [S, N, 66, 30] pre-allocation.
+
     Returns a dict with keys:
-        edge_index, x_all, y_all, num_nodes, num_snapshots, wc_to_idx
+        edge_index, fastrp, x_delays, x_procurement, y_all,
+        num_nodes, num_snapshots, wc_to_idx
     """
     edge_index_np, wc_to_idx = extractor.get_edge_index()
     num_nodes = len(wc_to_idx)
@@ -491,39 +497,58 @@ def build_dataset(extractor: Neo4jDataExtractor) -> dict[str, Any]:
 
     num_snapshots = x_delays.shape[0]
 
-    # FastRP broadcast: [N, 64] -> [S, N, 64, 30]
-    fastrp_expanded = np.broadcast_to(
-        fastrp[np.newaxis, :, :, np.newaxis],
-        (num_snapshots, num_nodes, config.FASTRP_DIM, config.PERIODS),
-    ).copy()
-
-    # Production delay: [S, N, 30] -> [S, N, 1, 30]
-    delay_expanded = x_delays[:, :, np.newaxis, :]
-
-    # Procurement delay: [S, N, 30] -> [S, N, 1, 30]
-    po_expanded = x_procurement[:, :, np.newaxis, :]
-
-    # Concatenate along feature axis: [S, N, 66, 30]
-    x_all = np.concatenate(
-        [fastrp_expanded, delay_expanded, po_expanded], axis=2
-    ).astype(np.float32)
-
-    np.nan_to_num(x_all, copy=False, nan=0.0)
+    np.nan_to_num(x_delays, copy=False, nan=0.0)
+    np.nan_to_num(x_procurement, copy=False, nan=0.0)
     np.nan_to_num(y_delays, copy=False, nan=0.0)
+    np.nan_to_num(fastrp, copy=False, nan=0.0)
+
+    # fastrp_t: [N, 64, 1] — broadcast-ready for per-snapshot concat
+    fastrp_t = torch.from_numpy(fastrp).float().unsqueeze(-1)
 
     log.info(
         "Dataset ready: %d snapshots, %d work centers, %d feature channels, %d periods",
-        num_snapshots, num_nodes, x_all.shape[2], config.PERIODS,
+        num_snapshots, num_nodes, config.IN_CHANNELS, config.PERIODS,
     )
 
     return {
-        "edge_index": torch.from_numpy(edge_index_np).long(),
-        "x_all": torch.from_numpy(x_all).float(),      # [S, N, C, P]
-        "y_all": torch.from_numpy(y_delays).float(),    # [S, N]
-        "num_nodes": num_nodes,
-        "num_snapshots": num_snapshots,
-        "wc_to_idx": wc_to_idx,
+        "edge_index":     torch.from_numpy(edge_index_np).long(),
+        "fastrp":         fastrp_t,                                      # [N, 64, 1]
+        "x_delays":       torch.from_numpy(x_delays).float(),            # [S, N, 30]
+        "x_procurement":  torch.from_numpy(x_procurement).float(),       # [S, N, 30]
+        "y_all":          torch.from_numpy(y_delays).float(),            # [S, N]
+        "num_nodes":      num_nodes,
+        "num_snapshots":  num_snapshots,
+        "wc_to_idx":      wc_to_idx,
     }
+
+
+# =============================================================================
+# Snapshot builder
+# =============================================================================
+def _build_snapshot(
+    fastrp: torch.Tensor,
+    x_delays: torch.Tensor,
+    x_procurement: torch.Tensor,
+    s: int,
+) -> torch.Tensor:
+    """Assemble the [N, 66, P] feature tensor for snapshot *s* on-the-fly.
+
+    Avoids pre-allocating the full [S, N, 66, 30] dataset (~100 GB at scale).
+
+    Args:
+        fastrp:        [N, 64, 1]  static graph embeddings
+        x_delays:      [S, N, P]   production delay windows
+        x_procurement: [S, N, P]   procurement delay windows
+        s: snapshot index
+
+    Returns:
+        [N, 66, P] tensor ready for the model forward pass.
+    """
+    p = x_delays.size(2)
+    fastrp_exp  = fastrp.expand(-1, -1, p)           # [N, 64, P]
+    delay_s     = x_delays[s].unsqueeze(1)            # [N,  1, P]
+    procure_s   = x_procurement[s].unsqueeze(1)       # [N,  1, P]
+    return torch.cat([fastrp_exp, delay_s, procure_s], dim=1)  # [N, 66, P]
 
 
 # =============================================================================
@@ -531,9 +556,11 @@ def build_dataset(extractor: Neo4jDataExtractor) -> dict[str, Any]:
 # =============================================================================
 def train(data: dict[str, Any]) -> None:
     """Full-batch training loop on the Blackwell GPU."""
-    edge_index = data["edge_index"].to(DEVICE)
-    x_all = data["x_all"]    # [S, N, C, P]
-    y_all = data["y_all"]    # [S, N]
+    edge_index    = data["edge_index"].to(DEVICE)
+    fastrp        = data["fastrp"]         # [N, 64, 1]  -- kept on CPU
+    x_delays      = data["x_delays"]       # [S, N, P]   -- kept on CPU
+    x_procurement = data["x_procurement"]  # [S, N, P]   -- kept on CPU
+    y_all         = data["y_all"]          # [S, N]
     num_snapshots = data["num_snapshots"]
 
     n_train = int(num_snapshots * config.TRAIN_RATIO)
@@ -560,7 +587,7 @@ def train(data: dict[str, Any]) -> None:
         h: torch.Tensor | None = None
 
         for s in range(n_train):
-            x_snap = x_all[s].to(DEVICE)           # [N, C, P]
+            x_snap = _build_snapshot(fastrp, x_delays, x_procurement, s).to(DEVICE)
             y_snap = y_all[s].to(DEVICE).unsqueeze(-1)  # [N, 1]
 
             mean, log_var, h = model(x_snap, edge_index, h=h)
@@ -583,7 +610,7 @@ def train(data: dict[str, Any]) -> None:
 
         with torch.no_grad():
             for s in range(n_train, n_train + n_val):
-                x_snap = x_all[s].to(DEVICE)
+                x_snap = _build_snapshot(fastrp, x_delays, x_procurement, s).to(DEVICE)
                 y_snap = y_all[s].to(DEVICE).unsqueeze(-1)
                 mean, log_var, h_val = model(x_snap, edge_index, h=h_val)
                 var = torch.exp(log_var).clamp(min=1e-6)
@@ -646,10 +673,16 @@ def evaluate(data: dict[str, Any], test_start_idx: int = 0) -> None:
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
 
-    edge_index = data["edge_index"].to(DEVICE)
-    x_all = data["x_all"]
-    y_all = data["y_all"]
+    edge_index    = data["edge_index"].to(DEVICE)
+    fastrp        = data["fastrp"]
+    x_delays      = data["x_delays"]
+    x_procurement = data["x_procurement"]
+    y_all         = data["y_all"]
     num_snapshots = data["num_snapshots"]
+    log.info(
+        "Evaluating on %d test snapshots (indices %d–%d)",
+        num_snapshots - test_start_idx, test_start_idx, num_snapshots - 1,
+    )
 
     criterion = nn.GaussianNLLLoss()
     mae_fn = nn.L1Loss()
@@ -659,7 +692,7 @@ def evaluate(data: dict[str, Any], test_start_idx: int = 0) -> None:
 
     with torch.no_grad():
         for s in range(test_start_idx, num_snapshots):
-            x_snap = x_all[s].to(DEVICE)
+            x_snap = _build_snapshot(fastrp, x_delays, x_procurement, s).to(DEVICE)
             y_snap = y_all[s].to(DEVICE).unsqueeze(-1)
             mean, log_var, h = model(x_snap, edge_index, h=h)
             var = torch.exp(log_var).clamp(min=1e-6)
@@ -694,7 +727,9 @@ def main() -> None:
         extractor.close()
 
     if args.evaluate:
-        evaluate(data)
+        n_train = int(data["num_snapshots"] * config.TRAIN_RATIO)
+        n_val   = int(data["num_snapshots"] * config.VAL_RATIO)
+        evaluate(data, test_start_idx=n_train + n_val)
     else:
         train(data)
 
