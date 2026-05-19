@@ -1,5 +1,5 @@
 # =============================================================================
-# VanTC -- Training Dependencies (install inside NGC PyTorch container)
+# ProcureIQ -- Training Dependencies (install inside NGC PyTorch container)
 # The NGC container already ships PyTorch + CUDA for Grace Blackwell.
 #
 # Usage (inside Dockerfile.train or interactive container):

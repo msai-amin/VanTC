@@ -1,14 +1,7 @@
 # =============================================================================
-# VanTC -- Python Dependencies (Ingestion + Dashboard + Inference)
+# ProcureIQ -- Python Dependencies (Simulation + Dashboard + Inference)
 # Install: pip install -r requirements.txt
 # =============================================================================
-
-# --- Core / async I/O -------------------------------------------------------
-aiohttp>=3.9
-
-# --- GTFS-Realtime protobuf parsing -----------------------------------------
-gtfs-realtime-bindings>=2.0.0
-protobuf>=4.25
 
 # --- Neo4j Python driver (async support) ------------------------------------
 neo4j>=5.20
@@ -19,12 +12,12 @@ pandas>=2.2
 
 # --- Dashboard ---------------------------------------------------------------
 streamlit>=1.36
-pydeck>=0.9
+plotly>=5.22
 
 # --- PyTorch (inference only -- CPU is fine for the dashboard) ---------------
 # On the DGX Spark, PyTorch + CUDA is pre-installed in the NGC container.
-# For dashboard inference, CPU wheels suffice.  Uncomment the next line if
-# running outside the NGC container:
+# For dashboard inference, CPU wheels suffice.  Uncomment if running outside
+# the NGC container:
 # torch>=2.3
 
 # --- PyTorch Geometric Temporal (model class import for inference) -----------
